@@ -5,7 +5,7 @@
 //      열린다. guest 는 프로필 편집·세션방 PL 참여만 가능(호스팅 용량 보호용 안전장치).
 //   ② 방 역할 GM/PL(rooms.ts, 생성자=소유자=GM)은 ①과 별개로 방 안에서만 의미를 가진다.
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
-import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, unlinkSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, unlinkSync, copyFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { collectAssetRefs as scanAssetRefs } from './assets'
 import type { PresenceStatus, ProfileLink, ProfileTheme } from './protocol'
@@ -41,6 +41,31 @@ function lobbyImageRef(v: unknown, maxLen: number, audio = false): string | unde
   if (ASSET_REF_RE.test(v)) return v
   const re = audio ? /^data:audio\/[a-z0-9.+-]+[;,]/i : /^data:image\/[a-z0-9.+-]+[;,]/i
   return re.test(v) ? v.slice(0, maxLen) : undefined
+}
+
+/**
+ * 그림 틀 정규화 — 숫자 몇 개만 통과시킨다. 클라와 같은 한계를 여기서 다시 건다.
+ * ⚠ 여기 없는 칸은 조용히 사라진다(스냅샷은 화이트리스트로 새로 지어진다). 그러면 발행은 성공한
+ *    것처럼 보이는데 새 기기에서 되받을 때 그 값만 없다.
+ * 높이는 위젯마다 한계가 다르지만 서버는 어느 위젯 것인지 모른다 — 두 한계를 아우르는 범위로 받고,
+ * 실제 위젯 한계는 그리는 쪽(클라 normalizeFrame)이 다시 좁힌다.
+ */
+function lobbyImageFrame(v: unknown): LobbyImageFrame | undefined {
+  if (!v || typeof v !== 'object') return undefined
+  const o = v as Record<string, unknown>
+  const num = (x: unknown, lo: number, hi: number): number | undefined =>
+    typeof x === 'number' && Number.isFinite(x) ? Math.min(hi, Math.max(lo, x)) : undefined
+  const out: LobbyImageFrame = {}
+  const h = num(o.h, 96, 460)
+  if (h !== undefined) out.h = Math.round(h)
+  if (o.fit === 'contain' || o.fit === 'cover') out.fit = o.fit
+  const zoom = num(o.zoom, 1, 3)
+  if (zoom !== undefined) out.zoom = Math.round(zoom * 100) / 100
+  const x = num(o.x, 0, 100)
+  if (x !== undefined) out.x = Math.round(x)
+  const y = num(o.y, 0, 100)
+  if (y !== undefined) out.y = Math.round(y)
+  return Object.keys(out).length ? out : undefined
 }
 
 /** 프로필 색 테마 정규화 — 모든 값 hex 검증. 전부 비면 undefined(제거). */
@@ -98,6 +123,8 @@ export interface UserSummary {
 
 /** 관리자 서버관리용 계정 요약(등급·가입일·마지막 접속 포함 — admin 전용). */
 export interface AdminAccountInfo {
+  /** 로비를 친구에게만 열어 둔 계정인가. 관리 화면이 표시한다. */
+  lobbyPrivate?: boolean
   id: string
   username: string
   nickname?: string
@@ -120,6 +147,7 @@ export interface LobbyGalleryItem {
   memo: string
   colors: string[]
   image?: string
+  frame?: LobbyImageFrame
 }
 export interface LobbyDDayItem {
   title: string
@@ -127,6 +155,18 @@ export interface LobbyDDayItem {
   mode: 'until' | 'since'
   date: string
   image?: string
+  frame?: LobbyImageFrame
+}
+/**
+ * 그림을 담는 틀 — 크기·채움·확대·자리. 그림 자체는 건드리지 않고 '보여 주는 방법'만 담는다.
+ * 숫자 몇 개라 용량 예산과 무관하고, 잘라 구운 사본을 따로 저장하지 않아도 방문자가 같은 모양으로 본다.
+ */
+export interface LobbyImageFrame {
+  h?: number
+  fit?: 'cover' | 'contain'
+  zoom?: number
+  x?: number
+  y?: number
 }
 /** 공개 캘린더 일정 1건(읽기전용 — 텍스트·색만). */
 export interface LobbyCalEvent {
@@ -174,6 +214,8 @@ export interface LobbyMusicTrack {
   cover?: string
   /** 오디오 'asset:<해시>' 참조(또는 data URL). 본인 조회에서만 응답에 실린다. */
   src: string
+  /** 곡별 음량(0~1). 미설정=1. 기기의 전체 볼륨과 곱해져 실제 소리가 된다. */
+  volume?: number
 }
 /** 세션 BGM 라이브러리 1곡 — 기기(IndexedDB)에 있던 목록을 계정에 얹어 웹·프로그램이 같은 목록을 본다.
  *  로비 음악과 마찬가지로 본인만 조회할 수 있다(방문자에게 내주지 않는다). */
@@ -223,7 +265,11 @@ const MAX_LOBBY_COVER = 400_000 // 음악 트랙 커버 1개
 const MAX_LOBBY_COVER_TOTAL = 5_000_000 // 커버 합계 상한 — accounts.json 비대화·본문 한도 방지(초과분은 제목만 저장)
 const MAX_LOBBY_GALLERY = 60
 const MAX_LOBBY_MUSIC = 200
-const MAX_LOBBY_ICONS = 24
+const MAX_LOBBY_ICON_IMAGES = 24
+// 좌표·이모지·이름·크기·숨김은 아이콘 하나에 수십 바이트뿐이라 그림과 같은 상한을 쓸 이유가 없다.
+// 배치는 아이콘을 하나 옮기면 밀려난 것까지 전부 좌표를 갖게 되므로(겹침 방지), 아이콘 수만큼 항목이 찬다.
+// 본체 14개 + 확장팩 몇 개가 오늘의 최대지만, 확장팩이 늘어도 최근에 옮긴 자리부터 잘리지 않게 넉넉히 둔다.
+const MAX_LOBBY_ICON_ATTRS = 64
 const MAX_LOBBY_MEMO = 4000
 const MAX_LOBBY_DDAY = 40 // 디데이 카드 개수 상한
 const MAX_LOBBY_DDAY_TOTAL = 5_000_000 // 디데이 이미지 합계 상한(accounts.json 비대화·본문 한도 방지)
@@ -275,11 +321,13 @@ function sanitizeLobby(v: unknown): LobbySnapshot | null {
     for (const g of o.gallery as Record<string, unknown>[]) {
       if (gallery.length >= MAX_LOBBY_GALLERY) break
       if (!g || typeof g !== 'object') continue
+      const frame = lobbyImageFrame(g.frame)
       gallery.push({
         title: typeof g.title === 'string' ? g.title.slice(0, 60) : '',
         memo: typeof g.memo === 'string' ? g.memo.slice(0, 300) : '',
         colors: Array.isArray(g.colors) ? (g.colors as unknown[]).slice(0, 4).map((c) => hexColor(c) ?? '') : [],
-        image: lobbyImageRef(g.image, MAX_LOBBY_IMAGE)
+        image: lobbyImageRef(g.image, MAX_LOBBY_IMAGE),
+        ...(frame ? { frame } : {})
       })
     }
   }
@@ -301,7 +349,7 @@ function sanitizeLobby(v: unknown): LobbySnapshot | null {
   const iconImages: Record<string, string> = {}
   if (o.iconImages && typeof o.iconImages === 'object') {
     for (const [k, val] of Object.entries(o.iconImages as Record<string, unknown>)) {
-      if (Object.keys(iconImages).length >= MAX_LOBBY_ICONS) break
+      if (Object.keys(iconImages).length >= MAX_LOBBY_ICON_IMAGES) break
       const img = lobbyImageRef(val, MAX_LOBBY_ICON)
       if (img) iconImages[k.slice(0, 40)] = img
     }
@@ -309,7 +357,7 @@ function sanitizeLobby(v: unknown): LobbySnapshot | null {
   const iconPos: Record<string, { x: number; y: number }> = {}
   if (o.iconPos && typeof o.iconPos === 'object') {
     for (const [k, val] of Object.entries(o.iconPos as Record<string, unknown>)) {
-      if (Object.keys(iconPos).length >= MAX_LOBBY_ICONS) break
+      if (Object.keys(iconPos).length >= MAX_LOBBY_ICON_ATTRS) break
       const p = val as Record<string, unknown>
       if (p && typeof p.x === 'number' && typeof p.y === 'number' && isFinite(p.x) && isFinite(p.y)) {
         iconPos[k.slice(0, 40)] = { x: Math.round(p.x), y: Math.round(p.y) }
@@ -319,7 +367,7 @@ function sanitizeLobby(v: unknown): LobbySnapshot | null {
   const iconEmojis: Record<string, string> = {}
   if (o.iconEmojis && typeof o.iconEmojis === 'object') {
     for (const [k, val] of Object.entries(o.iconEmojis as Record<string, unknown>)) {
-      if (Object.keys(iconEmojis).length >= MAX_LOBBY_ICONS) break
+      if (Object.keys(iconEmojis).length >= MAX_LOBBY_ICON_ATTRS) break
       if (typeof val === 'string' && val.trim()) iconEmojis[k.slice(0, 40)] = val.slice(0, 16)
     }
   }
@@ -327,7 +375,7 @@ function sanitizeLobby(v: unknown): LobbySnapshot | null {
   const iconLabels: Record<string, string> = {}
   if (o.iconLabels && typeof o.iconLabels === 'object') {
     for (const [k, val] of Object.entries(o.iconLabels as Record<string, unknown>)) {
-      if (Object.keys(iconLabels).length >= MAX_LOBBY_ICONS) break
+      if (Object.keys(iconLabels).length >= MAX_LOBBY_ICON_ATTRS) break
       if (typeof val === 'string' && val.trim()) iconLabels[k.slice(0, 40)] = val.trim().slice(0, 24)
     }
   }
@@ -335,7 +383,7 @@ function sanitizeLobby(v: unknown): LobbySnapshot | null {
   const iconSizes: Record<string, number> = {}
   if (o.iconSizes && typeof o.iconSizes === 'object') {
     for (const [k, val] of Object.entries(o.iconSizes as Record<string, unknown>)) {
-      if (Object.keys(iconSizes).length >= MAX_LOBBY_ICONS) break
+      if (Object.keys(iconSizes).length >= MAX_LOBBY_ICON_ATTRS) break
       if (typeof val === 'number' && isFinite(val)) iconSizes[k.slice(0, 40)] = Math.min(72, Math.max(32, Math.round(val)))
     }
   }
@@ -343,7 +391,7 @@ function sanitizeLobby(v: unknown): LobbySnapshot | null {
   const hiddenIcons: Record<string, boolean> = {}
   if (o.hiddenIcons && typeof o.hiddenIcons === 'object') {
     for (const [k, val] of Object.entries(o.hiddenIcons as Record<string, unknown>)) {
-      if (Object.keys(hiddenIcons).length >= MAX_LOBBY_ICONS) break
+      if (Object.keys(hiddenIcons).length >= MAX_LOBBY_ICON_ATTRS) break
       if (val === true) hiddenIcons[k.slice(0, 40)] = true
     }
   }
@@ -356,13 +404,15 @@ function sanitizeLobby(v: unknown): LobbySnapshot | null {
       const image = lobbyImageRef(d.image, MAX_LOBBY_IMAGE)
       const keepImg = image && image.length <= ddayBudget
       if (keepImg) ddayBudget -= image!.length
+      const frame = lobbyImageFrame(d.frame)
       ddays.push({
         title: typeof d.title === 'string' ? d.title.slice(0, 60) : '',
         emoji: typeof d.emoji === 'string' ? d.emoji.slice(0, 8) : '',
         mode: d.mode === 'since' ? 'since' : 'until',
         // 날짜는 'YYYY-MM-DD' 만 허용(그 외는 빈 문자열 → 클라가 안전 처리).
         date: typeof d.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.date) ? d.date : '',
-        ...(keepImg ? { image } : {})
+        ...(keepImg ? { image } : {}),
+        ...(frame ? { frame } : {})
       })
     }
   }
@@ -500,12 +550,16 @@ function sanitizeLobbyMusic(v: unknown): LobbyMusicTrack[] | null {
     if (src.length > srcBudget) continue
     srcBudget -= src.length
     const title = typeof raw.title === 'string' ? raw.title.slice(0, 200) : ''
+    // ⚠ 여기는 필드를 하나씩 적어 새로 짓는 자리다. 안 적으면 조용히 사라진다(보관함에 올렸다 받는 순간).
+    const volume =
+      typeof raw.volume === 'number' && Number.isFinite(raw.volume) ? Math.max(0, Math.min(1, raw.volume)) : undefined
+    const vol = volume === undefined ? {} : { volume }
     const cover = lobbyImageRef(raw.cover, MAX_LOBBY_COVER)
     if (cover && cover.length <= coverBudget) {
       coverBudget -= cover.length
-      out.push({ title, cover, src })
+      out.push({ title, cover, src, ...vol })
     } else {
-      out.push({ title, src })
+      out.push({ title, src, ...vol })
     }
   }
   return out
@@ -742,6 +796,12 @@ export interface AuthStore {
   removeFriend(token: string, userId: string): FriendResult
   /** 내 친구·받은신청·보낸신청 목록(요약). 온라인 표시는 relay 가 덧붙인다. */
   friendList(token: string): FriendListResult
+  /**
+   * 친구 목록 차례를 사람이 정한 대로 바꾼다.
+   * ⚠ 목록에 없는 id 는 버리고, 빠진 친구는 뒤에 붙인다. 차례를 바꾸려던 조작이
+   *   친구를 끊는 일이 되면 안 된다.
+   */
+  reorderFriends(token: string, ids: string[]): { ok: boolean; error?: string }
   /** 토큰 소유 계정의 프로필(닉네임·사진·소개) 부분 갱신. */
   updateProfile(token: string, patch: ProfilePatch): ProfileResult
   /** 수동 프레즌스 상태 저장(계정 영속). 무효 값/계정 없음이면 false. */
@@ -840,7 +900,23 @@ export function createAuthStore(opts?: {
         if (Array.isArray(data.accounts)) accounts = data.accounts
       }
     } catch (e) {
-      console.error('[auth] accounts.json 로드 실패. 빈 목록으로 시작:', e)
+      // 빈 목록으로 시작하면 다음 저장이 깨진 원본을 덮어쓴다 — 손대기 전에 사본을 남겨 되살릴 길을 열어 둔다.
+      let kept = ''
+      try {
+        if (existsSync(accountsPath)) {
+          const t = new Date()
+          const p = (n: number): string => String(n).padStart(2, '0')
+          const stamp = `${t.getFullYear()}${p(t.getMonth() + 1)}${p(t.getDate())}-${p(t.getHours())}${p(t.getMinutes())}${p(t.getSeconds())}`
+          copyFileSync(accountsPath, `${accountsPath}.bad-${stamp}`)
+          kept = `accounts.json.bad-${stamp}`
+        }
+      } catch {
+        /* 사본조차 못 남기면 원본은 그대로 둔 채 진행 — 아래 로그가 유일한 단서가 된다 */
+      }
+      console.error(
+        `[auth] accounts.json 로드 실패. 빈 목록으로 시작합니다${kept ? ` (원본은 ${kept} 로 보존)` : ''}:`,
+        e
+      )
     }
     try {
       if (existsSync(configPath)) config = JSON.parse(readFileSync(configPath, 'utf8')) as ConfigShape
@@ -1202,6 +1278,7 @@ export function createAuthStore(opts?: {
           avatar: a.avatar,
           role: a.role,
           createdAt: a.createdAt,
+          lobbyPrivate: a.lobbyPrivate,
           lastSeenAt: a.lastSeenAt
         }))
         .sort((x, y) => x.createdAt - y.createdAt)
@@ -1342,6 +1419,28 @@ export function createAuthStore(opts?: {
         incoming: mapIds(me.friendReqIn),
         outgoing: mapIds(me.friendReqOut)
       }
+    },
+
+    reorderFriends(token, ids) {
+      const meId = accountIdForToken(token)
+      if (!meId) return { ok: false, error: '로그인이 필요합니다.' }
+      const me = accounts.find((x) => x.id === meId)
+      if (!me) return { ok: false, error: '계정을 찾을 수 없습니다.' }
+      const have = me.friends ?? []
+      const want = Array.isArray(ids) ? ids.filter((x) => typeof x === 'string') : []
+      const seen = new Set<string>()
+      const next: string[] = []
+      for (const id of want) {
+        if (have.includes(id) && !seen.has(id)) {
+          seen.add(id)
+          next.push(id)
+        }
+      }
+      // ⚠ 적히지 않은 친구는 원래 차례를 지키며 뒤에 붙인다(버리면 조용한 친구 끊기가 된다).
+      for (const id of have) if (!seen.has(id)) next.push(id)
+      me.friends = next
+      save()
+      return { ok: true }
     },
 
     updateProfile(token, patch) {
